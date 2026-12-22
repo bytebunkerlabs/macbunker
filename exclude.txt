@@ -20,6 +20,19 @@ __pycache__
 .claude/daemon.log
 .claude/daemon.lock
 
+# Claude Desktop: VM image (~9 GB, re-downloaded), bundled binaries and Chromium caches
+Library/Application Support/Claude/vm_bundles
+Library/Application Support/Claude/claude-code-vm
+Library/Application Support/Claude/claude-code
+Library/Application Support/Claude/Cache
+Library/Application Support/Claude/Code Cache
+Library/Application Support/Claude/GPUCache
+Library/Application Support/Claude/DawnWebGPUCache
+Library/Application Support/Claude/DawnGraphiteCache
+Library/Application Support/Claude/GraphiteDawnCache
+Library/Application Support/Claude/Shared Dictionary
+Library/Application Support/Claude/Crashpad
+
 # Codex: reinstallable or bulky (config, auth, rules, skills, sessions, sqlite state are kept)
 .codex/plugins
 .codex/cache
@@ -29,11 +42,16 @@ __pycache__
 .codex/ipc
 .codex/process_manager
 
-# VS Code / Cursor: per-workspace caches (settings, keybindings, snippets, globalStorage are kept)
-Library/Application Support/Code/User/workspaceStorage
+# VS Code / Cursor: local file-edit history. workspaceStorage is KEPT: that is where Copilot Chat and Cursor
+# keep each workspace's chat sessions.
 Library/Application Support/Code/User/History
-Library/Application Support/Cursor/User/workspaceStorage
 Library/Application Support/Cursor/User/History
+
+# Model weights: huge, and re-downloadable. Only extensions nothing else uses (*.pth and *.pt are also tiny
+# Python path files).
+*.gguf
+*.safetensors
+*.ckpt
 
 # Unix sockets cannot be archived (ssh control-master, gpg-agent, iTerm2, Omnissa Horizon)
 .ssh/cm-*

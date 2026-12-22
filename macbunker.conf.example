@@ -4,9 +4,24 @@
 # How many daily snapshots to keep in <root>/snapshots/
 MACBUNKER_RETENTION=14
 
-# Extra places to copy each snapshot to, colon-separated. Skipped silently when not mounted.
+# Extra places that also get the newest snapshot (verified byte for byte) and the toolkit, colon-separated,
+# so each one can restore a new Mac on its own. Create the folder once; while it is missing (disk unplugged)
+# the destination is skipped, and it gets the then-newest snapshot at the first backup after it is back.
 # Example: MACBUNKER_EXTRA_DESTS="/Volumes/BackupSSD/mac-backups:$HOME/Library/CloudStorage/OneDrive-Personal/mac-backups"
 MACBUNKER_EXTRA_DESTS=""
+# How many snapshots to keep on each of them (empty = same as MACBUNKER_RETENTION).
+MACBUNKER_EXTRA_RETENTION=""
+
+# Full mirror: one current copy of your WHOLE home folder (minus mirror-exclude.txt) in an encrypted disk
+# image in this folder, refreshed after every backup while the disk is plugged in. Same passphrase as the
+# snapshots. Create the folder once. Example: MACBUNKER_MIRROR_DEST="/Volumes/BackupSSD/mac-backups"
+MACBUNKER_MIRROR_DEST=""
+# Ceiling for that image (it only uses what it holds). Empty = 80% of the disk. Example: 1500g
+MACBUNKER_MIRROR_SIZE=""
+# Files iCloud has evicted from this Mac (Desktop & Documents with "Optimize Mac Storage") are downloaded,
+# copied into the mirror and evicted again, a few at a time. 0 = leave them out of the mirror.
+MACBUNKER_MIRROR_HYDRATE=1
+MACBUNKER_MIRROR_JOBS=6
 
 # Where to look for git repos (colon-separated) and how deep.
 MACBUNKER_REPO_ROOTS="$HOME/Documents:$HOME/Projects:$HOME/dev:$HOME/Desktop"
@@ -32,3 +47,10 @@ MACBUNKER_REPO_OWNERS=""
 # Daily backup time (local). Missed runs (Mac asleep) fire at the next wake.
 MACBUNKER_SCHEDULE_HOUR=13
 MACBUNKER_SCHEDULE_MINUTE=30
+
+# Folders outside ~ that the mirror should hold as well (colon-separated). Default: Claude Code's temp folder.
+# MACBUNKER_MIRROR_EXTRA_PATHS="/private/tmp/claude-$(id -u)"
+
+# 1 = after each backup, every snapshot but the newest stays in iCloud only (it is downloaded again when you
+# verify or restore it). Frees the internal disk; iCloud Drive otherwise keeps all of them here as well.
+MACBUNKER_EVICT_OLDER=0

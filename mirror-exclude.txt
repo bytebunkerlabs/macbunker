@@ -1,0 +1,21 @@
+# Left OUT of the full home mirror (MACBUNKER_MIRROR_DEST). Everything else under ~ is copied.
+#   a line with a slash      a path relative to your home folder
+#   a line without one       a name or glob, matched at any depth
+#   glob >SIZE               that glob, but only files larger than SIZE (100M, 1G)
+# The backup folders themselves are always left out.
+
+.Trash
+
+# Model weights: huge, and re-downloadable from wherever they came from. The size test keeps small files
+# that merely share an extension (every Python environment has *.pth path files).
+*.gguf >100M
+*.safetensors >100M
+*.ckpt >100M
+*.pth >100M
+*.pt >100M
+*.onnx >100M
+*.h5 >100M
+.ollama/models
+.cache/huggingface
+.cache/lm-studio
+.lmstudio/models
