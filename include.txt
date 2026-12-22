@@ -11,7 +11,17 @@
 .copilot
 .cursor
 .mcp-auth
-Library/Application Support/Claude/claude_desktop_config.json
+.gemini
+.agents
+.github-copilot-cli
+# Claude Desktop: MCP config, Claude Code / agent-mode sessions, settings (VM image and caches excluded)
+Library/Application Support/Claude
+# Gemini: ~/.gemini above holds the CLI's settings, login and per-project chat history (tmp/*/chats);
+# these are the desktop app's and Antigravity's own stores.
+Library/Application Support/com.google.GeminiMacOS
+Library/Application Support/Antigravity
+# Note: project-level .claude/, CLAUDE.md, CLAUDE.local.md and .mcp.json under your repo roots and every
+# top-level folder of ~ are captured automatically (repos archive), gitignored or not.
 
 # ── Shell and terminal ────────────────────────────────────────────────────────
 .zshrc
@@ -48,6 +58,12 @@ Library/Application Support/Cursor/User
 .npmrc
 .yarnrc
 .cargo/config.toml
+.cargo/credentials.toml
+.gem/credentials
+.fly
+.wrangler
+.netrc
+.pypirc
 .local/bin
 .aws
 .kube

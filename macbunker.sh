@@ -5,11 +5,14 @@
 # Runs on stock macOS only (bash 3.2, bsdtar, LibreSSL, launchd). Restore needs nothing installed.
 # Snapshots are built locally in ~/.macbunker/snapshots and then published to
 # <root>/snapshots/<timestamp>/ (root defaults to iCloud Drive/mac-backups). They are encrypted
-# (AES-256-CBC, PBKDF2) with a passphrase kept in the login keychain.
+# (AES-256-CBC, PBKDF2) with a passphrase kept in the login keychain. Each one is also copied to every
+# MACBUNKER_EXTRA_DESTS folder that is mounted, and MACBUNKER_MIRROR_DEST gets one current copy of the
+# whole home folder inside an encrypted disk image.
 #
 #   macbunker init [--root DIR] [--generate]   install the toolkit (default: iCloud Drive/mac-backups), set up passphrase + schedule
-#   macbunker backup                      take a snapshot now (and publish pending ones)
-#   macbunker publish                     push snapshots that are still only local into the root
+#   macbunker backup [--no-mirror]        take a snapshot now, publish it, copy it to extra destinations, refresh the mirror
+#   macbunker publish                     push snapshots that are still only local into the root and the extra destinations
+#   macbunker mirror [open|close]         refresh the full home mirror now / mount it to browse / unmount it
 #   macbunker restore [options]           restore onto this Mac (see --help)
 #   macbunker verify [SNAPSHOT]           decrypt + checksum a snapshot without touching anything
 #   macbunker list | status               what exists, how old, is the schedule running
@@ -22,7 +25,7 @@ set -o pipefail
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/Applications/Visual Studio Code.app/Contents/Resources/app/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
-VERSION="1.3.0"
+VERSION="1.5.0"
 SCRIPT_PATH="$0"
 case "$SCRIPT_PATH" in /*) ;; *) SCRIPT_PATH="$PWD/$SCRIPT_PATH" ;; esac
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
@@ -95,12 +98,21 @@ CONF="$(pick_file macbunker.conf)"
 INCLUDE_FILE="$(pick_file include.txt)"
 EXCLUDE_FILE="$(pick_file exclude.txt)"
 DEFAULTS_FILE="$(pick_file defaults-restore.txt)"
+MIRROR_EXCLUDE_FILE="$(pick_file mirror-exclude.txt)"
 
 # Defaults; override in macbunker.conf
 MACBUNKER_RETENTION=14
 MACBUNKER_EXTRA_DESTS=""
+MACBUNKER_EXTRA_RETENTION=""    # snapshots kept on each extra destination; empty = same as MACBUNKER_RETENTION
+MACBUNKER_EVICT_OLDER=0         # 1 = snapshots older than the newest stay in iCloud only (frees this disk)
+MACBUNKER_MIRROR_DEST=""        # folder on an external disk for the full home mirror; empty = no mirror
+MACBUNKER_MIRROR_SIZE=""        # ceiling for the mirror image, e.g. 1500g; empty = 80% of that disk
+MACBUNKER_MIRROR_HYDRATE=1      # also fetch files iCloud has evicted from this Mac (download, copy, evict again)
+MACBUNKER_MIRROR_JOBS=6         # parallel iCloud downloads while doing so
+MACBUNKER_MIRROR_EXTRA_PATHS="/private/tmp/claude-$(id -u)"   # folders outside ~ to mirror as well (colon-separated); default: Claude Code's temp folder
 MACBUNKER_REPO_ROOTS="$HOME/Documents:$HOME/Projects:$HOME/dev:$HOME/Desktop"
 MACBUNKER_REPO_DEPTH=4
+MACBUNKER_SCAN_HOME=1   # also search every top-level folder of ~ (not Library/media/hidden) for repos and Claude files
 MACBUNKER_REPO_SKIP=""
 MACBUNKER_MAX_BUNDLE_MB=1024
 MACBUNKER_MAX_PATCH_MB=200
@@ -119,9 +131,33 @@ CLEANUP_DIR=""
 # ── helpers ──────────────────────────────────────────────────────────────────
 log()  { printf '%s [macbunker] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "${LOGFILE:-/dev/null}"; }
 warn() { printf '%s [macbunker] WARN: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "${LOGFILE:-/dev/null}" >&2; }
-die()  { warn "$*"; exit 1; }
+die()  { warn "$*"; notify "$*"; exit 1; }
 run()  { if [ "$DRY" = 1 ]; then log "[dry-run] $*"; else "$@"; fi; }
+# Nobody reads the log of an unattended run, so a failure there also goes to Notification Center.
+notify() {
+  [ -t 2 ] && return 0
+  osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "macbunker failed"' -e 'end run' "$1" >/dev/null 2>&1 || true
+}
+# Replace a file only with a complete copy. cp truncates the destination before it reads the source, and
+# reading a file iCloud has evicted fails for a launchd job ("Resource deadlock avoided"): a plain cp then
+# leaves a 0-byte file behind. When that file is the script the schedule runs, every later run does nothing
+# and exits 0.
+safe_cp() { # src dst
+  local tmp="$2.new.$$"
+  if cp "$1" "$tmp" 2>/dev/null && [ -s "$tmp" ] && [ "$(stat -f %z "$tmp" 2>/dev/null)" = "$(stat -f %z "$1" 2>/dev/null)" ]; then
+    mv -f "$tmp" "$2"
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+}
+is_mountpoint() { [ -d "$1" ] && [ "$(stat -f %d "$1" 2>/dev/null)" != "$(stat -f %d "$1/.." 2>/dev/null)" ]; }
+free_kb() { df -k "$1" 2>/dev/null | awk 'NR == 2 { print $4 }'; }
 hsize() { du -sh "$1" 2>/dev/null | cut -f1; }
+# Apparent size in bytes of every regular file under a dir. Used instead of du for copy checks: APFS keeps
+# speculative preallocation on a freshly streamed file for a while, so du of a just-built snapshot is a few
+# percent larger than du of its copy, which made every new snapshot fail its publish check until next day.
+tree_bytes() { find "$1" -type f -exec stat -f %z {} + 2>/dev/null | awk '{s+=$1} END {printf "%.0f\n", s}'; }
 uid()  { id -u; }
 
 root_readable() { readable "$ROOT/include.txt"; }
@@ -194,12 +230,38 @@ latest_snapshot() { ls -1 "$SNAPDIR" 2>/dev/null | grep -E '^[0-9]{4}-[0-9]{2}-[
 mirror_toolkit() {
   root_readable || return 0
   mkdir -p "$LOCAL" "$(dirname "$LAUNCHER")"
-  local f
-  for f in macbunker.sh macbunker.conf include.txt exclude.txt defaults-restore.txt README.md; do
-    [ -f "$ROOT/$f" ] && cp "$ROOT/$f" "$LOCAL/$f" 2>/dev/null || true
+  local f next="$LOCAL/macbunker.sh.next"
+  for f in macbunker.conf include.txt exclude.txt mirror-exclude.txt defaults-restore.txt README.md GUIDE.md; do
+    [ -f "$ROOT/$f" ] || continue
+    safe_cp "$ROOT/$f" "$LOCAL/$f" || warn "could not read $ROOT/$f (evicted by iCloud?); keeping the local copy"
   done
-  chmod +x "$LOCAL/macbunker.sh" 2>/dev/null || true
-  cp "$ROOT/macbunker.sh" "$LAUNCHER" && chmod +x "$LAUNCHER"
+  # The script the schedule runs is only ever replaced by a complete copy that parses.
+  if [ -f "$ROOT/macbunker.sh" ] && safe_cp "$ROOT/macbunker.sh" "$next" && bash -n "$next" 2>/dev/null; then
+    chmod +x "$next" && mv -f "$next" "$LOCAL/macbunker.sh"
+  else
+    rm -f "$next"
+    warn "could not read $ROOT/macbunker.sh (evicted by iCloud?); keeping the local copy"
+  fi
+  if [ -s "$LOCAL/macbunker.sh" ]; then
+    safe_cp "$LOCAL/macbunker.sh" "$LAUNCHER" && chmod +x "$LAUNCHER" || true
+  fi
+}
+
+# Double-click in Finder on a new Mac: opens Terminal and runs the full restore from that folder.
+write_restore_command() { # dir
+  cat > "$1/RESTORE-ON-NEW-MAC.command" <<'EOF'
+#!/bin/bash
+# macbunker: restore this Mac from the newest snapshot in this folder. Safe to run again.
+# Shows the plan and asks before changing anything; replaced files go to ~/macbunker-restore-<time>/replaced/.
+cd "$(dirname "$0")" || exit 1
+echo "Restoring from: $(pwd)"
+echo "Close Claude Code / Codex sessions first; this replaces their state folders."
+echo
+/bin/bash ./macbunker.sh restore --repos mine "$@"
+echo
+read -r -p "Done. Press Return to close." _
+EOF
+  chmod +x "$1/RESTORE-ON-NEW-MAC.command"
 }
 
 # Move finished local snapshots into the root (atomic per snapshot: copy to a temp name, then rename).
@@ -213,10 +275,17 @@ publish_pending() {
       warn "$ROOT is not writable from this process; snapshot $s stays in $LOCAL_SNAPS until 'macbunker publish' runs from Terminal"
       return 0
     fi
+    # Same volume (the usual case, iCloud Drive lives in ~/Library): a rename is atomic and needs no second
+    # copy of a multi-GB snapshot on a disk that may be nearly full.
+    if [ "$(stat -f %d "$LOCAL_SNAPS/$s" 2>/dev/null)" = "$(stat -f %d "$SNAPDIR" 2>/dev/null)" ] \
+       && mv "$LOCAL_SNAPS/$s" "$SNAPDIR/$s" 2>>"${LOGFILE:-/dev/null}"; then
+      log "published snapshot $s to $(printf '%s' "$SNAPDIR" | sed "s|$HOME|~|") ($(hsize "$SNAPDIR/$s"))"
+      continue
+    fi
     tmp="$SNAPDIR/.incoming-$s"
     rm -rf "$tmp"
     if cp -R "$LOCAL_SNAPS/$s" "$tmp" 2>>"${LOGFILE:-/dev/null}" \
-       && [ "$(du -sk "$tmp" | cut -f1)" -ge "$(du -sk "$LOCAL_SNAPS/$s" | cut -f1)" ] \
+       && [ "$(tree_bytes "$tmp")" = "$(tree_bytes "$LOCAL_SNAPS/$s")" ] \
        && mv "$tmp" "$SNAPDIR/$s"; then
       rm -rf "$LOCAL_SNAPS/$s"
       log "published snapshot $s to $(printf '%s' "$SNAPDIR" | sed "s|$HOME|~|") ($(hsize "$SNAPDIR/$s"))"
@@ -305,8 +374,30 @@ expand_includes() { # outfile   (paths relative to $HOME; globs allowed on lines
   done < "$INCLUDE_FILE"
 }
 
-build_home_tar() { # stage listfile   -> stage/home.tar.gz
-  local stage="$1" list="$2" line
+# What existed in ~ but is not in the archive (model weights, VMs, toolchains, iCloud-synced folders), so a new
+# Mac can be checked against it: names only, two levels deep, no sizes (du over hundreds of GB is too slow).
+write_home_inventory() { # out
+  local d
+  {
+    echo "# ~ on $(scutil --get ComputerName 2>/dev/null || hostname) at $(date '+%Y-%m-%d %H:%M')"
+    ls -la "$HOME"
+    for d in "$HOME"/* "$HOME"/.[!.]*; do
+      [ -d "$d" ] && [ ! -L "$d" ] || continue
+      case "${d#$HOME/}" in Library | .Trash | .cache | .npm) continue ;; esac
+      echo; echo "## ~/${d#$HOME/}"
+      ls -A "$d" 2>/dev/null | head -n 200 | while IFS= read -r e; do
+        printf '%s\n' "$e"
+        [ -d "$d/$e" ] && [ ! -L "$d/$e" ] && ls -A "$d/$e" 2>/dev/null | head -n 50 | sed 's/^/    /'
+      done
+    done
+  } > "$1" 2>/dev/null || true
+}
+
+# tar | gzip | encrypt in one stream, straight into the snapshot: nothing uncompressed or unencrypted is
+# ever written, so a snapshot needs only its own size in free space (it used to need about three times that).
+build_home_archive() { # stage listfile out.enc shafile
+  local stage="$1" list="$2" out="$3" sha="$4" line shapid
+  local -a EX rc
   EX=(--exclude .DS_Store)
   if readable "$EXCLUDE_FILE"; then
     while IFS= read -r line || [ -n "$line" ]; do
@@ -314,17 +405,34 @@ build_home_tar() { # stage listfile   -> stage/home.tar.gz
       EX+=(--exclude "$line")
     done < "$EXCLUDE_FILE"
   fi
+  # bsdtar reads "-C" and a directory on the next line of a -T list as a change of directory, which puts
+  # _macbunker/ (metadata staged outside ~) into the same archive without a second pass.
+  { cat "$list"; printf '%s\n' "-C" "$stage" "_macbunker"; } > "$stage/tar-list.txt"
   log "archiving $(wc -l < "$list" | tr -d ' ') home paths"
+  mkfifo "$stage/sha.fifo"
+  ( shasum -a 256 < "$stage/sha.fifo" | cut -d' ' -f1 > "$stage/sha.out" ) &
+  shapid=$!
   # ACLs/flags are deliberately not archived: macOS puts "deny delete" ACLs on ~/Library folders, which
   # would make the restored/staged copies undeletable.
-  tar -cf "$stage/home.tar" --no-acls --no-fflags --no-mac-metadata "${EX[@]}" -C "$HOME" -T "$list" 2>>"${LOGFILE:-/dev/null}" || warn "tar reported warnings (see log)"
-  tar -rf "$stage/home.tar" --no-acls --no-fflags --no-mac-metadata -C "$stage" _macbunker 2>>"${LOGFILE:-/dev/null}"
-  gzip -f "$stage/home.tar"
+  set +e
+  tar -cf - --no-acls --no-fflags --no-mac-metadata "${EX[@]}" -C "$HOME" -T "$stage/tar-list.txt" 2>>"${LOGFILE:-/dev/null}" \
+    | gzip \
+    | tee "$stage/sha.fifo" \
+    | openssl enc -aes-256-cbc -md sha256 -pbkdf2 -iter "$MACBUNKER_PBKDF2_ITER" -salt -pass fd:3 -out "$out" 3<<<"$PASS"
+  rc=("${PIPESTATUS[@]}")
+  wait "$shapid"
+  set -e
+  rm -f "$stage/sha.fifo"
+  [ "${rc[1]}" = 0 ] && [ "${rc[2]}" = 0 ] && [ "${rc[3]}" = 0 ] && [ -s "$out" ] && [ -s "$stage/sha.out" ] \
+    || die "building the home archive failed (gzip ${rc[1]}, tee ${rc[2]}, openssl ${rc[3]}); is the disk full?"
+  [ "${rc[0]}" = 0 ] || warn "tar reported warnings (see log)"
+  printf '%s  %s\n' "$(cat "$stage/sha.out")" "home.tar.gz" > "$sha"
 }
 
 repo_is_mine() { # remote bundle
   local o
-  [ "$2" = yes ] && [ "$1" = "-" ] && return 0
+  # No remote means local-only work (including a 'git init' with no commits yet, which cannot be bundled)
+  [ "$1" = "-" ] && return 0
   for o in $MACBUNKER_REPO_OWNERS; do
     case "$1" in *"/$o/"* | *":$o/"*) return 0 ;; esac
   done
@@ -358,7 +466,9 @@ scan_one_repo() { # repo tsv outdir
     [ -n "$first" ] && remote="$(git -C "$repo" remote get-url "$first" 2>/dev/null || true)"
   fi
   branch="$(git -C "$repo" symbolic-ref --short -q HEAD 2>/dev/null || git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo '?')"
-  dirty="$(git -C "$repo" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+  # trustctime=false: fetching an iCloud-evicted file and evicting it again (the mirror does this) moves the
+  # file's change time. Git would then re-read every such file to be sure, downloading them one at a time.
+  dirty="$(git -c core.trustctime=false -C "$repo" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
   unpushed="$(git -C "$repo" log --branches --not --remotes --oneline 2>/dev/null | wc -l | tr -d ' ')"
   stashes="$(git -C "$repo" stash list 2>/dev/null | wc -l | tr -d ' ')"
   gitkb="$(du -sk "$repo/.git" 2>/dev/null | cut -f1)"; [ -n "$gitkb" ] || gitkb=0
@@ -375,7 +485,7 @@ scan_one_repo() { # repo tsv outdir
 
   # Uncommitted work: tracked diff + untracked (non-ignored) files
   if [ "$dirty" -gt 0 ]; then
-    if git -C "$repo" diff --binary HEAD > "$out/$slug.patch" 2>/dev/null && [ -s "$out/$slug.patch" ]; then
+    if git -c core.trustctime=false -C "$repo" diff --binary HEAD > "$out/$slug.patch" 2>/dev/null && [ -s "$out/$slug.patch" ]; then
       if [ "$(du -sk "$out/$slug.patch" | cut -f1)" -le $((MACBUNKER_MAX_PATCH_MB * 1024)) ]; then patch=yes
       else rm -f "$out/$slug.patch"; note="${note}patch too large; "; fi
     else
@@ -415,23 +525,73 @@ scan_one_repo() { # repo tsv outdir
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rel" "$remote" "$branch" "$dirty" "$unpushed" "$stashes" "$bundle" "$patch" "$secrets" "$note" >> "$tsv"
 }
 
+# Folders to search for repos and project Claude files: MACBUNKER_REPO_ROOTS, plus (MACBUNKER_SCAN_HOME=1)
+# every other top-level folder in ~, so a checkout dropped at ~/foo or ~/work/foo is never silently missed.
+search_roots() {
+  local d
+  printf '%s\n' "$MACBUNKER_REPO_ROOTS" | tr ':' '\n'
+  [ "${MACBUNKER_SCAN_HOME:-1}" = 1 ] || return 0
+  for d in "$HOME"/*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    case "${d#$HOME/}" in Library | Applications | Movies | Music | Pictures | Public | Downloads | node_modules) continue ;; esac
+    case ":$MACBUNKER_REPO_ROOTS:" in *":$d:"*) continue ;; esac
+    printf '%s\n' "$d"
+  done
+}
+
 scan_repos() { # tsv outdir
   local tsv="$1" out="$2" root gitdir n
   mkdir -p "$out"
   printf 'path\tremote\tbranch\tdirty_files\tunpushed_commits\tstashes\tbundle\tpatch\tsecrets\tnote\n' > "$tsv"
-  printf '%s' "$MACBUNKER_REPO_ROOTS" | tr ':' '\n' | while IFS= read -r root; do
+  search_roots | while IFS= read -r root; do
     [ -d "$root" ] || continue
     find "$root" -maxdepth "$MACBUNKER_REPO_DEPTH" -type d -name .git \
       -not -path '*/node_modules/*' -not -path '*/.venv/*' -not -path '*/Library/*' 2>/dev/null
   done | sort -u > "$out/.gitdirs"
   n="$(wc -l < "$out/.gitdirs" | tr -d ' ')"
-  log "scanning $n git repos under $(printf '%s' "$MACBUNKER_REPO_ROOTS" | sed "s|$HOME|~|g")"
+  log "scanning $n git repos under $(search_roots | sed "s|^$HOME|~|" | tr '\n' ' ')"
   while IFS= read -r gitdir; do
     [ -n "$gitdir" ] || continue
     scan_one_repo "${gitdir%/.git}" "$tsv" "$out" || warn "repo scan failed: $gitdir"
   done < "$out/.gitdirs"
   rm -f "$out/.gitdirs"
   log "repos needing bundles/patches: $(ls "$out" 2>/dev/null | wc -l | tr -d ' ') artifact(s), $(hsize "$out")"
+}
+
+# Project-level AI tool files under the repo roots: <project>/.claude/* (settings.local.json, skills,
+# agents, commands, hooks), CLAUDE.md, CLAUDE.local.md, .mcp.json, and the same for Gemini / Antigravity
+# (.gemini/, .antigravity/, GEMINI.md), Codex (.codex/, AGENTS.md), .agents/ and Cursor. Many are gitignored
+# or live in folders that are not git repos, so the repo scan alone never captures them. Taken whole
+# (tracked or not): tiny. The archive keeps its original name so older snapshots still restore.
+archive_claude_project_files() { # out.tgz
+  local out="$1" root list n got
+  list="$(mktemp "${TMPDIR:-/tmp}/macbunker-cp.XXXXXX")"
+  search_roots | while IFS= read -r root; do
+    [ -d "$root" ] || continue
+    case "$root" in "$HOME"/*) ;; *) continue ;; esac   # restored relative to $HOME
+    find "$root" -maxdepth $((MACBUNKER_REPO_DEPTH + 3)) \
+      \( -name node_modules -o -name .venv -o -name .git -o -name Library -o -path '*/.claude/worktrees' \) -prune -o \
+      -type f \( -path '*/.claude/*' -o -name CLAUDE.md -o -name CLAUDE.local.md -o -name .mcp.json \
+        -o -path '*/.gemini/*' -o -name GEMINI.md -o -name .geminiignore -o -path '*/.antigravity/*' \
+        -o -name AGENTS.md -o -path '*/.agents/*' -o -path '*/.agent/*' -o -path '*/.codex/*' \
+        -o -path '*/.cursor/*' -o -name .cursorrules \) \
+      ! -name '*.lock' ! -name '.DS_Store' -print 2>/dev/null
+  done | sed "s|^$HOME/||" | sort -u > "$list"
+  n="$(wc -l < "$list" | tr -d ' ')"
+  if [ "$n" -gt 0 ]; then
+    # tar exits non-zero when it cannot read some files (iCloud-evicted ones under ~/Documents in a launchd
+    # job, for example) but still writes everything else: keep that instead of discarding the whole archive.
+    tar -czf "$out" -C "$HOME" -T "$list" 2>>"${LOGFILE:-/dev/null}" || true
+    got="$(tar -tzf "$out" 2>/dev/null | grep -vc '/$' || true)"
+    if [ "${got:-0}" -gt 0 ]; then
+      log "project AI files (.claude/ .gemini/ .antigravity/ .codex/, CLAUDE.md GEMINI.md AGENTS.md, .mcp.json): $got file(s), $(hsize "$out")"
+      [ "$got" -ge "$n" ] || warn "$((n - got)) of $n project AI files could not be read (see log)"
+    else
+      rm -f "$out"
+      warn "could not archive project AI files"
+    fi
+  fi
+  rm -f "$list"
 }
 
 prune_snapshots() {
@@ -447,21 +607,91 @@ prune_snapshots() {
   find "$LOGDIR" -name '*.log' -mtime +60 -delete 2>/dev/null || true
 }
 
-copy_extra_dests() { # snap
-  local d
-  printf '%s' "$MACBUNKER_EXTRA_DESTS" | tr ':' '\n' | while IFS= read -r d; do
+# Older snapshots in iCloud Drive give their space on this disk back: they stay in iCloud and come down again
+# when something reads them; the newest stays local. brctl only evicts what has finished uploading, so this
+# is tried on every run. Left to itself, a nearly full disk makes macOS evict files of its own choosing,
+# which is how this toolkit's own script once went missing.
+evict_older_snapshots() {
+  local newest s f
+  [ "${MACBUNKER_EVICT_OLDER:-0}" = 1 ] || return 0
+  case "$SNAPDIR" in "$ICLOUD"/*) ;; *) return 0 ;; esac
+  command -v brctl >/dev/null 2>&1 || return 0
+  newest="$(latest_snapshot)"
+  ls -1 "$SNAPDIR" 2>/dev/null | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$' | while IFS= read -r s; do
+    [ "$s" = "$newest" ] && continue
+    find "$SNAPDIR/$s" -type f -name '*.enc' ! -flags +dataless -print 2>/dev/null | while IFS= read -r f; do
+      brctl evict "$f" >/dev/null 2>&1 && log "freed $s/$(basename "$f") on this disk (it stays in iCloud)" || true
+    done
+  done || true
+}
+
+# Where the newest complete snapshot can be read without a download: still local, or in the root and not
+# evicted by iCloud.
+newest_readable_snapshot() {
+  local s
+  s="$(ls -1 "$LOCAL_SNAPS" 2>/dev/null | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$' | sort | tail -n 1)"
+  if [ -n "$s" ] && [ -f "$LOCAL_SNAPS/$s/.complete" ]; then printf '%s' "$LOCAL_SNAPS/$s"; return 0; fi
+  s="$(latest_snapshot)"
+  [ -n "$s" ] && [ -f "$SNAPDIR/$s/.complete" ] || return 0
+  [ -z "$(find "$SNAPDIR/$s" -type f -flags +dataless 2>/dev/null | head -n 1)" ] || return 0
+  printf '%s' "$SNAPDIR/$s"
+}
+
+# Each extra destination (an external SSD, another cloud folder) is a second, self-contained root: the newest
+# snapshot is copied there, compared byte for byte, and joined by the toolkit, so that folder alone restores
+# a new Mac. A destination whose folder is missing is a disk that is not plugged in: it gets the then-newest
+# snapshot on the first backup or 'macbunker publish' after it is back.
+# Runs before publish_pending, while the new snapshot is still on the local disk.
+sync_extra_dests() {
+  local d src s tmp f old keep="${MACBUNKER_EXTRA_RETENTION:-$MACBUNKER_RETENTION}"
+  [ -n "$MACBUNKER_EXTRA_DESTS" ] || return 0
+  src="$(newest_readable_snapshot)"
+  printf '%s\n' "$MACBUNKER_EXTRA_DESTS" | tr ':' '\n' | while IFS= read -r d; do
     [ -n "$d" ] || continue
-    if [ -d "$d" ]; then
-      mkdir -p "$d/snapshots" && cp -R "$1" "$d/snapshots/" && log "copied snapshot to $d"
-      cp "$LOCAL"/macbunker.sh "$LOCAL"/*.txt "$LOCAL"/macbunker.conf "$LOCAL"/README.md "$d/" 2>/dev/null || true
-    else
-      warn "extra destination not mounted, skipped: $d"
+    if [ ! -d "$d" ]; then warn "extra destination not mounted, skipped: $d"; continue; fi
+    if ! mkdir -p "$d/snapshots" 2>/dev/null || ! ( : > "$d/snapshots/.probe.$$" ) 2>/dev/null; then
+      warn "extra destination is not writable from this process (grant $APP Full Disk Access, or run 'macbunker publish' from Terminal): $d"
+      continue
     fi
+    rm -f "$d/snapshots/.probe.$$"
+    for f in macbunker.sh macbunker.conf include.txt exclude.txt mirror-exclude.txt defaults-restore.txt README.md GUIDE.md; do
+      [ -s "$LOCAL/$f" ] && safe_cp "$LOCAL/$f" "$d/$f" || true
+    done
+    chmod +x "$d/macbunker.sh" 2>/dev/null || true
+    write_restore_command "$d" 2>/dev/null || true
+    if [ -z "$src" ]; then
+      warn "no snapshot on this disk to copy to $d (the newest one is evicted by iCloud; the next backup will be copied)"
+    else
+      s="$(basename "$src")"
+      if [ ! -d "$d/snapshots/$s" ]; then
+        tmp="$d/snapshots/.incoming-$s"
+        rm -rf "$tmp"
+        if cp -R "$src" "$tmp" 2>>"${LOGFILE:-/dev/null}" \
+           && [ "$(tree_bytes "$tmp")" = "$(tree_bytes "$src")" ] \
+           && (cd "$src" && find . -type f -print) | while IFS= read -r f; do cmp -s "$src/$f" "$tmp/$f" || exit 1; done \
+           && mv "$tmp" "$d/snapshots/$s"; then
+          log "copied snapshot $s to $d and verified it byte for byte ($(hsize "$d/snapshots/$s"))"
+        else
+          rm -rf "$tmp"
+          warn "could not copy snapshot $s to $d"
+        fi
+      fi
+    fi
+    ls -1 "$d/snapshots" 2>/dev/null | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$' | sort -r | tail -n +$((keep + 1)) | while IFS= read -r old; do
+      log "pruning old snapshot $old from $d"
+      rm -rf "$d/snapshots/$old"
+    done || true
   done || true
 }
 
 cmd_backup() {
-  local ts snap stage f src
+  local ts snap stage f src mirror=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --no-mirror) mirror=0; shift ;;
+      *) die "unknown backup option: $1" ;;
+    esac
+  done
   mkdir -p "$LOCAL_SNAPS" "$LOGDIR"
   mirror_toolkit
   readable "$INCLUDE_FILE" || die "no include.txt readable at $ROOT, $LOCAL or $SCRIPT_DIR — run 'macbunker init' first"
@@ -477,7 +707,7 @@ cmd_backup() {
 
   write_manifest "$snap/manifest.txt" "$ts"
   dump_brew "$snap/Brewfile"
-  { echo "# /Applications"; ls /Applications 2>/dev/null; echo; echo "# ~/Applications"; ls "$HOME/Applications" 2>/dev/null; } > "$snap/apps.txt"
+  { echo "# /Applications"; ls /Applications 2>/dev/null; echo; echo "# ~/Applications"; ls "$HOME/Applications" 2>/dev/null || true; } > "$snap/apps.txt"
 
   export_defaults "$stage/_macbunker/defaults"
   expand_includes "$stage/_macbunker/include-expanded.txt"
@@ -487,12 +717,13 @@ cmd_backup() {
   crontab -l > "$stage/_macbunker/crontab.txt" 2>/dev/null || true
   launchctl list > "$stage/_macbunker/launchctl-list.txt" 2>/dev/null || true
   (command -v claude >/dev/null 2>&1 && claude mcp list) > "$stage/_macbunker/claude-mcp-list.txt" 2>/dev/null || true
+  write_home_inventory "$stage/_macbunker/home-inventory.txt"
 
-  build_home_tar "$stage" "$stage/_macbunker/include-expanded.txt"
-  seal "$stage/home.tar.gz" "$snap/home.tar.gz.enc" "$snap/home.sha256"
+  build_home_archive "$stage" "$stage/_macbunker/include-expanded.txt" "$snap/home.tar.gz.enc" "$snap/home.sha256"
   log "home archive sealed: $(hsize "$snap/home.tar.gz.enc")"
 
   scan_repos "$snap/repos.tsv" "$stage/repos"
+  archive_claude_project_files "$stage/repos/_claude-project-files.tgz"
   if [ -n "$(ls -A "$stage/repos" 2>/dev/null)" ]; then
     tar -czf "$stage/repos.tar.gz" -C "$stage" repos
     seal "$stage/repos.tar.gz" "$snap/repos.tar.gz.enc" "$snap/repos.sha256"
@@ -500,16 +731,17 @@ cmd_backup() {
   fi
 
   mkdir -p "$snap/toolkit"
-  for f in macbunker.sh macbunker.conf include.txt exclude.txt defaults-restore.txt README.md; do
+  for f in macbunker.sh macbunker.conf include.txt exclude.txt mirror-exclude.txt defaults-restore.txt README.md GUIDE.md; do
     src="$(pick_file "$f")"
     readable "$src" && cp "$src" "$snap/toolkit/" || true
   done
   date > "$snap/.complete"
   log "snapshot $ts built locally ($(hsize "$snap"))"
 
+  sync_extra_dests
   publish_pending
-  copy_extra_dests "$snap" 2>/dev/null || true
   prune_snapshots
+  evict_older_snapshots
   date '+%Y-%m-%d' > "$SCHED_MARKER"
   local pend; pend="$(pending_count)"
   if [ "$pend" -gt 0 ]; then
@@ -517,15 +749,570 @@ cmd_backup() {
   else
     log "done: $(ls -1 "$SNAPDIR" 2>/dev/null | grep -cE '^[0-9]{4}-' || echo 0) snapshot(s) in $(printf '%s' "$SNAPDIR" | sed "s|$HOME|~|"), newest $ts"
   fi
+
+  # The mirror comes last and in its own subshell: it can run for hours the first time, and nothing that
+  # goes wrong in it may cost the snapshot that is already safe.
+  if [ "$mirror" = 1 ] && [ -n "$MACBUNKER_MIRROR_DEST" ]; then
+    if [ -d "$MACBUNKER_MIRROR_DEST" ]; then
+      ( run_mirror ) || warn "the home mirror did not finish (see $LOGFILE)"
+    else
+      warn "mirror destination not mounted, mirror skipped: $MACBUNKER_MIRROR_DEST"
+    fi
+  fi
 }
 
 cmd_publish() {
   mkdir -p "$LOGDIR"; LOGFILE="$LOGDIR/publish.log"
-  root_writable || die "$ROOT is not writable from this process (run from Terminal, or grant $APP Full Disk Access)"
   mirror_toolkit
+  sync_extra_dests
+  root_writable || die "$ROOT is not writable from this process (run from Terminal, or grant $APP Full Disk Access)"
   publish_pending
   prune_snapshots
+  evict_older_snapshots
   log "pending local snapshots: $(pending_count)"
+}
+
+# ── full home mirror ─────────────────────────────────────────────────────────
+# Snapshots hold what is painful to rebuild. The mirror holds everything: one current copy of the whole home
+# folder (minus mirror-exclude.txt) in an encrypted disk image on an external disk, opened with the same
+# passphrase as the snapshots.
+#
+# It works from lists (what is here, what is there) instead of a recursive copy because of the files iCloud
+# has evicted from this Mac. Reading one downloads it and leaves it on the internal disk, so a recursive copy
+# of a home with more evicted data than free space fills the drive. Local files are copied by tar, which
+# cannot open an evicted file it was never given the name of; evicted files are fetched a few at a time,
+# copied, and evicted again.
+MIRROR_IMAGE="home-mirror.sparsebundle"
+MIRROR_MNT=""
+MIRROR_OURS=0
+MIRROR_WORK=""   # global, not local: the EXIT trap that removes it runs after run_mirror has returned
+NL='
+'
+
+mirror_find_mount() { # image  -> where it is mounted, if it is
+  local real
+  real="$(cd "$1" 2>/dev/null && pwd -P)" || return 0
+  hdiutil info 2>/dev/null | awk -F'\t' -v img="$real" '
+    /^image-path/ { on = (substr($0, index($0, ": ") + 2) == img) }
+    on && /^\/dev\// && NF >= 3 && $3 ~ /^\// { print $3; exit }'
+}
+
+mirror_open() { # [browse]  -> MIRROR_MNT
+  local img="$MACBUNKER_MIRROR_DEST/$MIRROR_IMAGE" size
+  [ -n "$MACBUNKER_MIRROR_DEST" ] || die "no mirror destination: set MACBUNKER_MIRROR_DEST in macbunker.conf"
+  [ -d "$MACBUNKER_MIRROR_DEST" ] || die "mirror destination not found (is the disk plugged in?): $MACBUNKER_MIRROR_DEST"
+  MIRROR_MNT="$(mirror_find_mount "$img")"
+  if [ -n "$MIRROR_MNT" ]; then MIRROR_OURS=0; return 0; fi
+  [ -n "$PASS" ] || PASS="$(get_passphrase)" || exit 1
+  if [ ! -d "$img" ]; then
+    size="$MACBUNKER_MIRROR_SIZE"
+    [ -n "$size" ] || size="$(df -k "$MACBUNKER_MIRROR_DEST" | awk 'NR == 2 { printf "%dg", $2 * 0.8 / 1048576 }')"
+    log "creating the encrypted mirror image (up to $size, grows as it fills): $img"
+    printf '%s' "$PASS" | hdiutil create -quiet -type SPARSEBUNDLE -fs APFS -volname macbunker-mirror \
+      -encryption AES-256 -stdinpass -size "$size" -imagekey sparse-band-size=131072 "$img" \
+      || die "could not create $img"
+  fi
+  if [ "${1:-}" = browse ]; then
+    printf '%s' "$PASS" | hdiutil attach -quiet -stdinpass -owners on "$img" \
+      || die "could not open $img (was it created with a different passphrase?)"
+    MIRROR_MNT="$(mirror_find_mount "$img")"
+    MIRROR_OURS=0
+    return 0
+  fi
+  MIRROR_MNT="$(mktemp -d "${TMPDIR:-/tmp}/macbunker-mirror.XXXXXX")" || die "mktemp failed"
+  if ! printf '%s' "$PASS" | hdiutil attach -quiet -stdinpass -nobrowse -owners on -mountpoint "$MIRROR_MNT" "$img"; then
+    rmdir "$MIRROR_MNT" 2>/dev/null
+    MIRROR_MNT=""
+    die "could not open $img (was it created with a different passphrase?)"
+  fi
+  MIRROR_OURS=1
+  is_mountpoint "$MIRROR_MNT" || die "the mirror image did not mount at $MIRROR_MNT"
+}
+
+mirror_close() {
+  [ -n "$MIRROR_MNT" ] && [ "$MIRROR_OURS" = 1 ] || return 0
+  hdiutil detach -quiet "$MIRROR_MNT" 2>/dev/null \
+    || { sleep 5; hdiutil detach -quiet -force "$MIRROR_MNT" 2>/dev/null; } \
+    || warn "could not unmount the mirror image at $MIRROR_MNT"
+  rmdir "$MIRROR_MNT" 2>/dev/null || true
+  MIRROR_MNT=""
+}
+
+# "T<TAB>size<TAB>mtime<TAB>./path" for every file, directory and symlink under a directory, sorted in the
+# C locale. T is R(egular), D(irectory) or S(ymlink). Directories carry no size or mtime: only their
+# existence is compared. Extra arguments are a find expression for what to prune.
+mirror_stat_list() { # dir out errfile [prune-expression...]
+  local dir="$1" out="$2" err="$3"
+  shift 3
+  if [ $# -gt 0 ]; then
+    (cd "$dir" && find . -xdev \( "$@" \) -prune -o \( -type f -o -type d -o -type l \) -print0 2>"$err" \
+      | xargs -0 stat -f '%HT%t%z%t%m%t%N' 2>/dev/null)
+  else
+    (cd "$dir" && find . -xdev \( -type f -o -type d -o -type l \) -print0 2>"$err" \
+      | xargs -0 stat -f '%HT%t%z%t%m%t%N' 2>/dev/null)
+  fi | LC_ALL=C awk -F'\t' 'NF >= 4 {
+      p = $0; sub(/^[^\t]*\t[^\t]*\t[^\t]*\t/, "", p)
+      if (p == ".") next
+      t = substr($1, 1, 1)
+      if (t == "D") print "D\t0\t0\t" p; else print t "\t" $2 "\t" $3 "\t" p
+    }' | LC_ALL=C sort > "$out"
+  return 0
+}
+
+# cp with a time limit (the alarm outlives the exec and ends cp when it fires).
+hydrate_cp() { # seconds src dst
+  if [ -x /usr/bin/perl ]; then /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 127' "$1" /bin/cp -p "$2" "$3" 2>/dev/null
+  else cp -p "$2" "$3" 2>/dev/null; fi
+}
+
+# Internal worker (xargs runs several at once): fetch an iCloud-evicted file by reading it, copy it into the
+# mirror, then evict it again so this Mac's free space ends where it started. Prints the paths that failed.
+cmd_hydrate() { # src-root dst-root ./path...
+  local sroot="$1" droot="$2" f src dst was size lim
+  shift 2
+  set +e   # one file that vanished or will not download must not stop the rest of the batch
+  for f in "$@"; do
+    src="$sroot/${f#./}"; dst="$droot/${f#./}"
+    was="$(stat -f '%Sf %z' "$src" 2>/dev/null)"
+    size="${was##* }"
+    case "$size" in '' | *[!0-9]*) size=0 ;; esac
+    # A download iCloud never delivers would hold this worker forever: allow 5 minutes plus 2 s per MB.
+    lim=$((${MACBUNKER_HYDRATE_TIMEOUT:-300} + size / 524288))
+    mkdir -p "$(dirname "$dst")" 2>/dev/null
+    if hydrate_cp "$lim" "$src" "$dst.mb-part" && mv -f "$dst.mb-part" "$dst"; then
+      case "$was" in *dataless*) brctl evict "$src" >/dev/null 2>&1 || true ;; esac
+    else
+      rm -f "$dst.mb-part" 2>/dev/null
+      printf '%s\n' "$f"
+    fi
+  done
+  return 0
+}
+
+mirror_hydrate() { # work src-root dst-root  -> work/hydrate.failed lists what could not be fetched
+  local w="$1" sroot="$2" droot="$3" n gb first pid t size f big=268435456
+  : > "$w/hydrate.failed"
+  n="$(wc -l < "$w/hydrate.paths" | tr -d ' ')"
+  [ "$n" -gt 0 ] || return 0
+  LC_ALL=C awk -F'\t' 'NR == FNR { want[$0] = 1; next }
+    { p = $0; sub(/^[^\t]*\t[^\t]*\t[^\t]*\t/, "", p); if (p in want) print $2 "\t" p }' \
+    "$w/hydrate.paths" "$w/need.lines" | LC_ALL=C sort -n > "$w/hydrate.sized"
+  gb="$(awk -F'\t' '{ s += $1 } END { printf "%.1f", s / 1073741824 }' "$w/hydrate.sized")"
+  if [ "$MACBUNKER_MIRROR_HYDRATE" != 1 ]; then
+    cp "$w/hydrate.paths" "$w/hydrate.failed"
+    warn "mirror: $n file(s) ($gb GB) exist only in iCloud and were not fetched (MACBUNKER_MIRROR_HYDRATE=0)"
+    return 0
+  fi
+  log "mirror: $n file(s) ($gb GB) exist only in iCloud: fetching each, copying it, evicting it again"
+  # One small file first, with a time limit: offline, every download would otherwise hang in turn.
+  first="$(head -n 1 "$w/hydrate.sized" | LC_ALL=C cut -f2-)"
+  /bin/bash "$SCRIPT_PATH" _hydrate "$sroot" "$droot" "$first" > "$w/probe.out" 2>/dev/null &
+  pid=$!
+  t=0
+  while kill -0 "$pid" 2>/dev/null && [ "$t" -lt 180 ]; do sleep 2; t=$((t + 2)); done
+  if kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null; echo timeout > "$w/probe.out"; fi
+  wait "$pid" 2>/dev/null
+  if [ -s "$w/probe.out" ]; then
+    cp "$w/hydrate.paths" "$w/hydrate.failed"
+    warn "mirror: iCloud is not delivering files right now (offline?); $n iCloud-only file(s) were not refreshed"
+    return 0
+  fi
+  LC_ALL=C awk -F'\t' -v big="$big" '$1 < big { sub(/^[^\t]*\t/, ""); print }' "$w/hydrate.sized" | tr '\n' '\0' \
+    | xargs -0 -n 20 -P "$MACBUNKER_MIRROR_JOBS" /bin/bash "$SCRIPT_PATH" _hydrate "$sroot" "$droot" >> "$w/hydrate.failed" 2>>"$LOGFILE"
+  # Large files one at a time, and only while the download fits with room to spare.
+  LC_ALL=C awk -F'\t' -v big="$big" '$1 >= big' "$w/hydrate.sized" > "$w/hydrate.big"
+  while IFS=$'\t' read -r size f; do
+    [ -n "$f" ] || continue
+    if [ "$(free_kb "$HOME")" -lt $((size / 1024 + 5242880)) ]; then
+      warn "mirror: not enough free space on this Mac to fetch $f ($((size / 1073741824)) GB) from iCloud"
+      printf '%s\n' "$f" >> "$w/hydrate.failed"
+      continue
+    fi
+    /bin/bash "$SCRIPT_PATH" _hydrate "$sroot" "$droot" "$f" >> "$w/hydrate.failed" 2>>"$LOGFILE"
+  done < "$w/hydrate.big"
+  f="$(wc -l < "$w/hydrate.failed" | tr -d ' ')"
+  log "mirror: fetched and copied $((n - f)) of $n iCloud-only file(s)"
+  if [ "$f" -gt 0 ]; then
+    warn "mirror: $f iCloud-only file(s) could not be fetched this time; they are listed in the log and tried again on the next run"
+    sed 's|^|not fetched from iCloud: |' "$w/hydrate.failed" >> "$LOGFILE"
+  fi
+  return 0
+}
+
+# One fast pass: the listed items (files, folders, symlinks; nothing below a folder unless it is listed too)
+# through a tar pipe. True only when both ends finished cleanly.
+mirror_tar_pass() { # src dst list
+  local -a rc
+  # ACLs and flags stay behind for the same reason as in the snapshots; extended attributes are kept.
+  # hdrcharset=BINARY: bsdtar otherwise rewrites every name to decomposed Unicode on extraction, and a name
+  #   whose bytes differ from the original would look like "missing here, extra there" on every later run.
+  # --null: a name with a carriage return in it (Finder's "Icon\r") does not survive a line-based list.
+  # !mac-ext: a file that really is named ._something must arrive as that file. The extracting tar would
+  #   otherwise take it for the extended attributes of its neighbour and it would never be written.
+  (cd "$1" && tr '\n' '\0' < "$3" \
+      | tar -cnf - --no-acls --no-fflags --no-mac-metadata --options hdrcharset=BINARY --null -T - 2>>"$LOGFILE") \
+    | (cd "$2" && tar -xpf - --xattrs --no-acls --no-fflags --options '!mac-ext' 2>>"$LOGFILE")
+  rc=("${PIPESTATUS[@]}")
+  [ "${rc[0]}" = 0 ] && [ "${rc[1]}" = 0 ]
+}
+
+# Single items the slow, sure way: cp carries extended attributes of any size. Prints what it could not copy.
+mirror_copy_each() { # src dst list
+  local p s d pd pm
+  while IFS= read -r p; do
+    s="$1/${p#./}"; d="$2/${p#./}"
+    if [ -L "$s" ]; then
+      mkdir -p "$(dirname "$d")" 2>/dev/null
+      [ -L "$d" ] || ln -s "$(readlink "$s")" "$d" 2>>"$LOGFILE" || printf '%s\n' "$p"
+    elif [ -d "$s" ]; then
+      mkdir -p "$d" 2>>"$LOGFILE" || printf '%s\n' "$p"
+    elif [ -f "$s" ]; then
+      pd="$(dirname "$d")"
+      mkdir -p "$pd" 2>/dev/null
+      if cp -p "$s" "$d.mb-part" 2>/dev/null && mv -f "$d.mb-part" "$d" 2>/dev/null; then continue; fi
+      # a folder that was copied read-only (Go's module cache): open it for the moment
+      pm="$(stat -f %Lp "$pd" 2>/dev/null)"
+      chmod u+w "$pd" 2>/dev/null
+      if cp -p "$s" "$d.mb-part" 2>>"$LOGFILE" && mv -f "$d.mb-part" "$d" 2>>"$LOGFILE"; then :
+      else rm -f "$d.mb-part" 2>/dev/null; printf '%s\n' "$p"; fi
+      [ -n "$pm" ] && chmod "$pm" "$pd" 2>/dev/null
+    fi   # gone since the scan: nothing to copy
+  done < "$3"
+  return 0
+}
+
+# The copy, with recovery. A file whose extended attributes are larger than a tar header may be (a resource
+# fork over about 1 MB: custom icons, old Mac documents) makes the extracting tar give up on the spot, and
+# everything listed after it would stay uncopied. So after a pass that did not end cleanly: see how far it
+# got (the items whose inode in the image changed since the pass began), copy the item it stopped at with
+# cp, and start another pass behind it. Items a pass skipped (unreadable at that moment) get one try with cp
+# at the end. Leaves the paths that could not be copied in work/copy.failed.
+mirror_copy() { # work src dst   (the list: work/copy.paths)
+  local w="$1" src="$2" dst="$3" t0 last pos n rounds=0 stuck=0
+  cp "$w/copy.paths" "$w/rest.paths"
+  : > "$w/stragglers.paths"
+  : > "$w/copy.failed"
+  while [ -s "$w/rest.paths" ]; do
+    rounds=$((rounds + 1))
+    t0=$(($(date +%s) - 2))
+    if mirror_tar_pass "$src" "$dst" "$w/rest.paths"; then break; fi
+    tr '\n' '\0' < "$w/rest.paths" | (cd "$dst" && xargs -0 stat -f '%c%t%N' 2>/dev/null) \
+      | LC_ALL=C awk -F'\t' -v t="$t0" '$1 >= t { sub(/^[^\t]*\t/, ""); print }' > "$w/pass.done"
+    last="$(tail -n 1 "$w/pass.done")"
+    pos=0
+    [ -n "$last" ] && pos="$(P="$last" LC_ALL=C awk '$0 == ENVIRON["P"] { n = NR } END { print n + 0 }' "$w/rest.paths")"
+    if [ "$pos" -gt 0 ]; then
+      stuck=0
+      head -n "$pos" "$w/rest.paths" | LC_ALL=C sort > "$w/head.sorted"
+      LC_ALL=C sort "$w/pass.done" | LC_ALL=C comm -23 "$w/head.sorted" - >> "$w/stragglers.paths"
+    else
+      stuck=$((stuck + 1))
+    fi
+    tail -n +$((pos + 1)) "$w/rest.paths" > "$w/rest.new"
+    n="$(wc -l < "$w/rest.new" | tr -d ' ')"
+    if [ "$n" -le 500 ] || [ "$rounds" -ge 300 ] || [ "$stuck" -ge 5 ]; then
+      cat "$w/rest.new" >> "$w/stragglers.paths"
+      break
+    fi
+    log "mirror: the fast copy stopped at $(head -n 1 "$w/rest.new") (see log); copying that item on its own, then going on with the other $((n - 1))"
+    { [ -n "$last" ] && printf '%s\n' "$last"; head -n 1 "$w/rest.new"; } > "$w/suspect.paths"
+    mirror_copy_each "$src" "$dst" "$w/suspect.paths" >> "$w/copy.failed"
+    tail -n +2 "$w/rest.new" > "$w/rest.paths"
+  done
+  n="$(wc -l < "$w/stragglers.paths" | tr -d ' ')"
+  if [ "$n" -gt 50000 ]; then
+    warn "mirror: $n item(s) under $src were not delivered by the fast copy, too many to retry one by one in this run"
+  elif [ "$n" -gt 0 ]; then
+    mirror_copy_each "$src" "$dst" "$w/stragglers.paths" >> "$w/copy.failed"
+  fi
+  n="$(wc -l < "$w/copy.failed" | tr -d ' ')"
+  if [ "$n" -gt 0 ]; then
+    warn "mirror: $n item(s) under $src could not be copied (macOS would not let them be read, or they changed while being read); they are listed in the log"
+    sed 's|^|could not copy: |' "$w/copy.failed" >> "$LOGFILE"
+  fi
+  return 0
+}
+
+# Names with a line break in them cannot travel through the line-based lists. They are rare (test fixtures,
+# mostly), so they go one at a time: each such file or folder is copied whole, and is removed from the
+# mirror once it is gone from the source, provided this tool put it there.
+mirror_odd_names() { # name key src dst [more-prune-terms...]
+  local name="$1" key="$2" src="$3" dst="$4" state="$MIRROR_MNT/.macbunker" w="$MIRROR_WORK" p q s d n=0 bad=0 gone=0 seen
+  shift 4
+  : > "$w/odd.now"
+  while IFS= read -r -d '' p; do
+    n=$((n + 1))
+    s="$src/${p#./}"; d="$dst/${p#./}"
+    printf '%s\0' "$p" >> "$w/odd.now"
+    if [ -L "$s" ]; then
+      mkdir -p "$(dirname "$d")" 2>/dev/null
+      [ -L "$d" ] || ln -s "$(readlink "$s")" "$d" 2>>"$LOGFILE" || bad=$((bad + 1))
+    elif [ -d "$s" ]; then
+      mkdir -p "$(dirname "$d")" 2>/dev/null
+      rm -rf "$d" 2>/dev/null
+      cp -Rp "$s" "$d" 2>>"$LOGFILE" || bad=$((bad + 1))
+    elif [ -f "$s" ]; then
+      [ -f "$d" ] && [ "$(stat -f '%z %m' "$s")" = "$(stat -f '%z %m' "$d")" ] && continue
+      [ -z "$(cmd_hydrate "$src" "$dst" "$p")" ] || bad=$((bad + 1))
+    fi
+    if [ ! -e "$d" ] && [ ! -L "$d" ]; then printf '%s\n' "$name/$(printf '%s' "${p#./}" | tr '\n' '?')" >> "$w/missing.all"; fi
+  done < <(cd "$src" && if [ $# -gt 0 ]; then find . -xdev \( "$@" \) -prune -o -name "*${NL}*" -print0 -prune 2>/dev/null
+                        else find . -xdev -name "*${NL}*" -print0 -prune 2>/dev/null; fi)
+  if [ -f "$state/$key.oddnames" ]; then
+    while IFS= read -r -d '' p; do
+      seen=0
+      while IFS= read -r -d '' q; do [ "$p" = "$q" ] && { seen=1; break; }; done < "$w/odd.now"
+      [ "$seen" = 1 ] && continue
+      # Gone for certain only if its folder can be listed and it is not in there: a folder macOS would not
+      # let this process read must not cost the mirror what it already holds.
+      s="$src/${p#./}"
+      if [ -e "$s" ] || [ -L "$s" ] || ! ls "$(dirname "$s")" >/dev/null 2>&1; then
+        printf '%s\0' "$p" >> "$w/odd.now"
+        continue
+      fi
+      case "$dst/${p#./}" in "$MIRROR_MNT"/?*) rm -rf "$dst/${p#./}" 2>>"$LOGFILE"; gone=$((gone + 1)) ;; esac
+    done < "$state/$key.oddnames"
+  fi
+  cp "$w/odd.now" "$state/$key.oddnames" 2>/dev/null
+  [ "$n" -gt 0 ] && log "mirror: $n item(s) under $src have a line break in their name; copied one at a time ($bad failed, $gone old one(s) removed)"
+  T_SRC=$((T_SRC + n)); T_DEL=$((T_DEL + gone))
+  return 0
+}
+
+# One source tree -> one folder in the image. Adds to the T_* totals and the *.all lists in $MIRROR_WORK.
+mirror_tree() { # name src dst prune-expression...
+  local name="$1" src="$2" dst="$3" key w state="$MIRROR_MNT/.macbunker"
+  local dst_esc line n_src n_dst n_copy n_hyd n_del n_fail n_unread n_ssd
+  shift 3
+  key="$(printf '%s' "$name" | tr '/' '_')"   # "extra/private/tmp/x" -> one file name for the lists kept about it
+  w="$MIRROR_WORK/$key"
+  case "$dst" in "$MIRROR_MNT"/?*) ;; *) die "mirror: unexpected mirror path '$dst'" ;; esac
+  mkdir -p "$w" "$dst" "$state" || die "cannot write to the mirror image at $MIRROR_MNT"
+
+  mirror_stat_list "$src" "$w/src.stat" "$w/scan.err" "$@"
+  if [ ! -s "$w/src.stat" ]; then warn "mirror: nothing readable in $src; left as it is in the mirror"; return 0; fi
+  (cd "$src" && find . -xdev \( "$@" \) -prune -o -type f -flags +dataless -print 2>/dev/null) \
+    | LC_ALL=C sort > "$w/evicted.paths"
+  mirror_stat_list "$dst" "$w/dst.stat" /dev/null -name "*${NL}*"
+  LC_ALL=C cut -f4- "$w/src.stat" | LC_ALL=C sort > "$w/src.paths"
+  LC_ALL=C comm -23 "$w/src.stat" "$w/dst.stat" > "$w/need.lines"    # in the source, not identical in the image
+  LC_ALL=C comm -13 "$w/src.stat" "$w/dst.stat" > "$w/gone.lines"    # in the image, not identical in the source
+
+  # Work done on the disk itself (from another Mac) is never overwritten or removed. An item is the disk's own
+  # when it is in the image, differs from the source, and is neither what the last run left there (the
+  # manifest) nor something an interrupted run was still writing (the pending list). Its parent folders are
+  # kept with it.
+  if [ -f "$state/$key.manifest" ]; then
+    LC_ALL=C comm -23 "$w/gone.lines" "$state/$key.manifest" | LC_ALL=C cut -f4- | LC_ALL=C sort -u > "$w/ssd.paths"
+  else
+    LC_ALL=C cut -f4- "$w/gone.lines" | LC_ALL=C sort -u > "$w/ssd.paths"
+  fi
+  if [ -s "$w/ssd.paths" ] && [ -f "$state/$key.pending" ]; then
+    LC_ALL=C comm -23 "$w/ssd.paths" "$state/$key.pending" > "$w/ssd.tmp" && mv "$w/ssd.tmp" "$w/ssd.paths"
+  fi
+  LC_ALL=C awk '{ p = $0; print p
+      while (match(p, /\/[^\/]*$/) && RSTART > 1) { p = substr(p, 1, RSTART - 1); if (p == ".") break; print p } }' \
+    "$w/ssd.paths" | LC_ALL=C sort -u > "$w/keep.paths"
+  n_ssd="$(wc -l < "$w/ssd.paths" | tr -d ' ')"
+
+  LC_ALL=C cut -f4- "$w/need.lines" | LC_ALL=C sort | LC_ALL=C comm -23 - "$w/ssd.paths" > "$w/need.paths"
+  LC_ALL=C comm -23 "$w/need.paths" "$w/evicted.paths" > "$w/copy.paths"
+  LC_ALL=C comm -12 "$w/need.paths" "$w/evicted.paths" > "$w/hydrate.paths"
+  LC_ALL=C cut -f4- "$w/gone.lines" | LC_ALL=C sort | LC_ALL=C comm -23 - "$w/src.paths" > "$w/delete.raw"
+  # Same path, different kind (a folder that became a file): the old one has to go before the copy.
+  if [ -s "$w/gone.lines" ]; then
+    LC_ALL=C awk -F'\t' '
+      { p = $0; sub(/^[^\t]*\t[^\t]*\t[^\t]*\t/, "", p) }
+      NR == FNR { was[p] = $1; next }
+      (p in was) && was[p] != $1 { print p }' "$w/gone.lines" "$w/need.lines" >> "$w/delete.raw"
+  fi
+  LC_ALL=C sort -u "$w/delete.raw" | LC_ALL=C comm -23 - "$w/keep.paths" > "$w/delete.paths"
+
+  # A folder macOS would not let this process read looks exactly like a folder that was emptied. Its copy in
+  # the mirror is left alone; if the errors cannot be attributed to folders, nothing is removed at all.
+  n_unread=0
+  if [ -s "$w/scan.err" ]; then
+    LC_ALL=C sed -n 's/^find: \(\..*\): [^:]*$/\1/p' "$w/scan.err" | LC_ALL=C sort -u > "$w/unreadable.paths"
+    n_unread="$(wc -l < "$w/unreadable.paths" | tr -d ' ')"
+    if [ "$n_unread" -gt 0 ]; then
+      LC_ALL=C awk 'NR == FNR { bad[n++] = $0; next }
+        { for (i = 0; i < n; i++) if ($0 == bad[i] || index($0, bad[i] "/") == 1) next; print }' \
+        "$w/unreadable.paths" "$w/delete.paths" > "$w/delete.kept" && mv "$w/delete.kept" "$w/delete.paths"
+      warn "mirror: $n_unread folder(s) under $src could not be read (macOS privacy protection, see log); their copies in the mirror were left as they are. Run from a terminal with Full Disk Access, or grant it to $APP"
+      sed "s|^|unreadable: $src/|" "$w/unreadable.paths" >> "$LOGFILE"
+    else
+      : > "$w/delete.paths"
+      warn "mirror: the scan of $src reported errors (see log); nothing was removed from the mirror this run"
+      cat "$w/scan.err" >> "$LOGFILE"
+    fi
+  fi
+
+  n_src="$(wc -l < "$w/src.stat" | tr -d ' ')"
+  n_dst="$(wc -l < "$w/dst.stat" | tr -d ' ')"
+  n_copy="$(wc -l < "$w/copy.paths" | tr -d ' ')"
+  n_hyd="$(wc -l < "$w/hydrate.paths" | tr -d ' ')"
+  n_del="$(wc -l < "$w/delete.paths" | tr -d ' ')"
+  log "mirror: $src: $n_src item(s), $n_dst in the mirror: $n_copy to copy, $n_hyd to fetch from iCloud, $n_del to remove"
+  if [ "$n_ssd" -gt 0 ]; then
+    warn "mirror: $n_ssd item(s) under $name/ were added or changed on the disk itself; they were left exactly as they are"
+    sed "s|^\./|$name/|" "$w/ssd.paths" >> "$MIRROR_WORK/ssd.all"
+  fi
+  cp "$w/need.paths" "$state/$key.pending" 2>/dev/null
+
+  if [ "$n_del" -gt 0 ]; then
+    if [ "$n_dst" -gt 2000 ] && [ "$n_del" -gt $((n_dst / 2)) ] && [ "${MACBUNKER_MIRROR_FORCE_DELETE:-0}" != 1 ]; then
+      warn "mirror: $n_del of $n_dst item(s) would be removed from $name/ in the mirror, which looks wrong, so nothing was removed (run once with MACBUNKER_MIRROR_FORCE_DELETE=1 if it is right)"
+      n_del=0
+    else
+      is_mountpoint "$MIRROR_MNT" || die "mirror: the image is no longer mounted"
+      dst_esc="$(printf '%s' "$dst" | sed 's/[&|\\]/\\&/g')"
+      LC_ALL=C sed "s|^\./|$dst_esc/|" "$w/delete.paths" | tr '\n' '\0' \
+        | xargs -0 -n 200 /bin/sh -c 'rm -rf "$@" 2>/dev/null || { chflags -R nouchg "$@" 2>/dev/null; chmod -R -P u+w "$@" 2>/dev/null; rm -rf "$@"; }' _ 2>>"$LOGFILE"
+    fi
+  fi
+
+  [ "$n_copy" -gt 0 ] && mirror_copy "$w" "$src" "$dst"
+
+  mirror_hydrate "$w" "$src" "$dst"
+  n_fail="$(wc -l < "$w/hydrate.failed" | tr -d ' ')"
+
+  # The result that counts: what is in the source and still has no copy in the mirror. Things that were
+  # listed and have since been deleted (temp files, caches) are not a failure. What the image holds now,
+  # minus the disk's own items, becomes the manifest the next run compares against.
+  if [ $# -gt 3 ]; then mirror_odd_names "$name" "$key" "$src" "$dst" "${@:4}"; else mirror_odd_names "$name" "$key" "$src" "$dst"; fi
+  mirror_stat_list "$dst" "$w/dst2.stat" /dev/null -name "*${NL}*"
+  LC_ALL=C cut -f4- "$w/dst2.stat" | LC_ALL=C sort | LC_ALL=C comm -23 "$w/src.paths" - \
+    | while IFS= read -r line; do
+        if [ -e "$src/${line#./}" ] || [ -L "$src/${line#./}" ]; then printf '%s\n' "$name/${line#./}"; fi
+      done >> "$MIRROR_WORK/missing.all"
+  if [ -s "$w/ssd.paths" ]; then
+    LC_ALL=C awk -F'\t' 'NR == FNR { own[$0] = 1; next }
+      { p = $0; sub(/^[^\t]*\t[^\t]*\t[^\t]*\t/, "", p); if (!(p in own)) print }' "$w/ssd.paths" "$w/dst2.stat" > "$state/$key.manifest.new"
+  else
+    cp "$w/dst2.stat" "$state/$key.manifest.new"
+  fi
+  mv -f "$state/$key.manifest.new" "$state/$key.manifest" && rm -f "$state/$key.pending"
+
+  T_SRC=$((T_SRC + n_src)); T_COPY=$((T_COPY + n_copy)); T_HYD=$((T_HYD + n_hyd)); T_FAIL=$((T_FAIL + n_fail))
+  T_DEL=$((T_DEL + n_del)); T_SSD=$((T_SSD + n_ssd))
+  rm -rf "$w"
+  return 0
+}
+
+# Runs in a subshell (see cmd_backup and cmd_mirror); errors are handled explicitly, not by 'set -e'.
+run_mirror() {
+  local line d oldifs n_missing n=0
+  local -a prune
+  set +e
+  [ -n "${LOGFILE:-}" ] || { mkdir -p "$LOGDIR"; LOGFILE="$LOGDIR/mirror-$(date +%Y-%m-%d_%H%M%S).log"; }
+  # One run at a time: the first one can still be fetching from iCloud when the next daily backup starts.
+  if ! mkdir "$LOCAL/mirror.lock" 2>/dev/null; then
+    if kill -0 "$(cat "$LOCAL/mirror.lock/pid" 2>/dev/null)" 2>/dev/null; then
+      log "mirror: another run (pid $(cat "$LOCAL/mirror.lock/pid")) is still working; not starting a second one"
+      return 0
+    fi
+    rm -rf "$LOCAL/mirror.lock"
+    mkdir "$LOCAL/mirror.lock" || die "cannot create $LOCAL/mirror.lock"
+  fi
+  sh -c 'echo $PPID' > "$LOCAL/mirror.lock/pid"
+  MIRROR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/macbunker-mw.XXXXXX")" || die "mktemp failed"
+  trap 'mirror_close; rm -rf "$MIRROR_WORK" "$LOCAL/mirror.lock"' EXIT
+  trap 'exit 130' INT TERM
+  mirror_open
+  : > "$MIRROR_WORK/missing.all"
+  : > "$MIRROR_WORK/ssd.all"
+  T_SRC=0 T_COPY=0 T_HYD=0 T_FAIL=0 T_DEL=0 T_SSD=0
+  log "mirror: comparing this Mac with $MACBUNKER_MIRROR_DEST/$MIRROR_IMAGE"
+
+  # What stays out of the copy of ~: the backups themselves and mirror-exclude.txt (a line with a slash is a
+  # path under ~, anything else a name or glob at any depth; "glob >SIZE" only matches files larger than
+  # SIZE, so "*.pth >100M" drops checkpoints and keeps the tiny .pth files every Python environment needs).
+  # The first term, names with a line break, only keeps such names out of the line-based lists:
+  # mirror_odd_names copies them separately and relies on that term coming first.
+  prune=( -name "*${NL}*" )
+  line="$LOCAL_SNAPS:$SNAPDIR:$MACBUNKER_MIRROR_DEST:$MACBUNKER_EXTRA_DESTS"
+  oldifs="$IFS"
+  IFS=':'
+  for d in $line; do
+    case "$d" in "$HOME"/*) prune+=( -o -path "./${d#$HOME/}" ) ;; esac
+  done
+  IFS="$oldifs"
+  if readable "$MIRROR_EXCLUDE_FILE"; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        '' | '#'*) continue ;;
+        *' >'[0-9]*) prune+=( -o '(' -name "${line%% >*}" -size "+${line##* >}" ')' ) ;;
+        */*) prune+=( -o -path "./${line%/}" ) ;;
+        *) prune+=( -o -name "$line" ) ;;
+      esac
+    done < "$MIRROR_EXCLUDE_FILE"
+  fi
+  mirror_tree home "$HOME" "$MIRROR_MNT/home" "${prune[@]}"
+
+  # Folders outside ~ (Claude Code's temp folder, for one) land under extra/ with their full path.
+  oldifs="$IFS"
+  IFS=':'
+  for d in $MACBUNKER_MIRROR_EXTRA_PATHS; do
+    IFS="$oldifs"
+    case "$d" in /?*) ;; *) continue ;; esac
+    n=$((n + 1))
+    if [ -d "$d" ]; then mirror_tree "extra${d%/}" "${d%/}" "$MIRROR_MNT/extra${d%/}" -name "*${NL}*"
+    else log "mirror: $d does not exist right now; its last copy stays in the mirror"; fi
+  done
+  IFS="$oldifs"
+
+  n_missing="$(wc -l < "$MIRROR_WORK/missing.all" | tr -d ' ')"
+  cp "$MIRROR_WORK/missing.all" "$LOCAL/mirror-missing.txt" 2>/dev/null
+  cp "$MIRROR_WORK/ssd.all" "$LOCAL/mirror-changed-on-disk.txt" 2>/dev/null
+  {
+    echo "macbunker $VERSION mirror of $(scutil --get ComputerName 2>/dev/null || hostname) ($USER)"
+    echo "refreshed: $(date)"
+    echo "home/      a copy of $HOME"
+    [ "$n" -gt 0 ] && echo "extra/     folders outside the home folder, under their full path: $MACBUNKER_MIRROR_EXTRA_PATHS"
+    echo "items:     $T_SRC on the Mac, $n_missing of them without a copy here (listed at the end)"
+    echo "this run:  $T_COPY copied, $((T_HYD - T_FAIL)) of $T_HYD fetched from iCloud, $T_DEL removed"
+    echo
+    echo "Anything you add or change here from another Mac is kept: later runs never overwrite or remove it."
+    echo "Currently $T_SSD such item(s):"
+    sed 's/^/  /' "$MIRROR_WORK/ssd.all"
+    echo
+    echo "left out on purpose (mirror-exclude.txt, plus the backup folders themselves):"
+    readable "$MIRROR_EXCLUDE_FILE" && grep -vE '^[[:space:]]*(#|$)' "$MIRROR_EXCLUDE_FILE" | sed 's/^/  /'
+    echo
+    echo "on the Mac but without a copy here:"
+    sed 's/^/  /' "$MIRROR_WORK/missing.all"
+  } > "$MIRROR_MNT/MIRROR-INFO.txt" 2>/dev/null
+  date '+%Y-%m-%d %H:%M' > "$LOCAL/last-mirror"
+  log "mirror: done. $((T_SRC - n_missing)) of $T_SRC item(s) have a copy ($(df -h "$MIRROR_MNT" | awk 'NR == 2 { print $3 }') used in the image)"
+  [ "$T_SSD" -gt 0 ] && log "mirror: $T_SSD item(s) added or changed on the disk itself were kept; list: $LOCAL/mirror-changed-on-disk.txt"
+  if [ "$n_missing" -gt 0 ]; then
+    warn "mirror: $n_missing item(s) have no copy yet; the list is in $LOCAL/mirror-missing.txt"
+    return 1
+  fi
+  return 0
+}
+
+cmd_mirror() {
+  local m
+  case "${1:-}" in
+    open)
+      mirror_open browse
+      [ -n "$MIRROR_MNT" ] || die "the mirror image did not mount"
+      echo "$MIRROR_MNT"
+      echo "Your files are under $MIRROR_MNT/home. Run 'macbunker mirror close' when you are done." >&2
+      ;;
+    close)
+      m="$(mirror_find_mount "$MACBUNKER_MIRROR_DEST/$MIRROR_IMAGE")"
+      [ -n "$m" ] || { echo "the mirror image is not mounted"; return 0; }
+      hdiutil detach "$m"
+      ;;
+    "" | --no-hydrate)
+      [ "${1:-}" = --no-hydrate ] && MACBUNKER_MIRROR_HYDRATE=0
+      [ -n "$MACBUNKER_MIRROR_DEST" ] || die "no mirror destination: set MACBUNKER_MIRROR_DEST in macbunker.conf"
+      ( run_mirror )
+      ;;
+    *) die "unknown mirror option: $1 (try 'macbunker help')" ;;
+  esac
 }
 
 # ── restore pieces ───────────────────────────────────────────────────────────
@@ -550,8 +1337,11 @@ step_brew() { # Brewfile
   run brew bundle install --file="$1" || warn "brew bundle had failures; rerun later with: brew bundle --file=\"$1\""
 }
 
-step_tools_pre() {
-  if [ ! -d "$HOME/.oh-my-zsh" ] && grep -q 'oh-my-zsh' "$HOME/.zshrc" 2>/dev/null; then
+step_tools_pre() { # work
+  # This runs before the home paths go back, because the installer refuses a ~/.oh-my-zsh that already
+  # exists. On a new Mac there is no ~/.zshrc yet at this point, so the one to look at is the saved one.
+  if [ ! -d "$HOME/.oh-my-zsh" ] \
+     && { grep -q 'oh-my-zsh' "$HOME/.zshrc" 2>/dev/null || grep -q 'oh-my-zsh' "${1:-}/stage/home/.zshrc" 2>/dev/null; }; then
     log "installing oh-my-zsh"
     if [ "$DRY" != 1 ]; then
       sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended --keep-zshrc || warn "oh-my-zsh install failed"
@@ -638,15 +1428,49 @@ step_repos() { # tsv rdir mode
       log "cloning ~/$rel from $remote"
       run mkdir -p "$(dirname "$dst")"
       run git clone -q "$remote" "$dst" || { warn "clone failed: $rel"; continue; }
+    elif [ -f "$rdir/$slug.untracked.tgz" ]; then
+      # Never-committed repo: recreate it empty and put its files back below
+      log "recreating ~/$rel (no commits yet) from its saved files"
+      run mkdir -p "$dst"
+      run git -C "$dst" init -q
     else
       warn "no remote and no bundle for ~/$rel; skipped"
       continue
     fi
     [ "$branch" != "?" ] && [ "$DRY" != 1 ] && git -C "$dst" checkout -q "$branch" 2>/dev/null || true
     [ -f "$rdir/$slug.patch" ] && { run git -C "$dst" apply --3way "$rdir/$slug.patch" || warn "patch did not apply cleanly: $rel (saved at $rdir/$slug.patch)"; }
-    [ -f "$rdir/$slug.untracked.tgz" ] && run tar -xzf "$rdir/$slug.untracked.tgz" -C "$dst"
-    [ -f "$rdir/$slug.secrets.tgz" ] && run tar -xzf "$rdir/$slug.secrets.tgz" -C "$dst"
-  done
+    # 'if', not '[ -f x ] && ...': the loop runs in a pipeline, so a false test as its last command would
+    # become the pipeline's status and, under 'set -e', end the whole restore right here.
+    if [ -f "$rdir/$slug.untracked.tgz" ]; then
+      run tar -xzf "$rdir/$slug.untracked.tgz" -C "$dst" || warn "could not unpack untracked files: $rel (saved at $rdir/$slug.untracked.tgz)"
+    fi
+    if [ -f "$rdir/$slug.secrets.tgz" ]; then
+      run tar -xzf "$rdir/$slug.secrets.tgz" -C "$dst" || warn "could not unpack .env files: $rel (saved at $rdir/$slug.secrets.tgz)"
+    fi
+  done || warn "the repo step stopped early; the rest of the restore continues (see $LOGFILE)"
+  return 0
+}
+
+# Runs after step_repos so clones land in empty dirs first. Never overwrites (tar -k), and skips files inside
+# a repo from repos.tsv that is not on disk, so a later manual 'git clone' does not hit a non-empty dir.
+step_claude_project_files() { # tsv rdir
+  local tsv="$1" arc="$2/_claude-project-files.tgz" missing keep n rel
+  [ -f "$arc" ] || return 0
+  missing="$(mktemp "${TMPDIR:-/tmp}/macbunker-m.XXXXXX")"; keep="$(mktemp "${TMPDIR:-/tmp}/macbunker-k.XXXXXX")"
+  if [ -f "$tsv" ]; then
+    tail -n +2 "$tsv" | cut -f1 | while IFS= read -r rel; do
+      if [ -n "$rel" ] && [ ! -e "$HOME/$rel" ]; then printf '%s\n' "$rel"; fi
+    done > "$missing"
+  fi
+  tar -tzf "$arc" | grep -v '/$' \
+    | awk 'FILENAME == ARGV[1] { m[$0] = 1; next } { for (r in m) if (index($0, r "/") == 1) next; print }' "$missing" - > "$keep"
+  n="$(wc -l < "$keep" | tr -d ' ')"
+  if [ "$n" -gt 0 ]; then
+    run tar -xzkf "$arc" -C "$HOME" -T "$keep" 2>>"$LOGFILE" || true
+    log "project Claude files: restored up to $n file(s) (existing files kept)"
+  fi
+  [ -s "$missing" ] && log "project Claude files for repos not restored are in $arc (extract with: tar -xzkf '$arc' -C ~ <path>)"
+  rm -f "$missing" "$keep"
   return 0
 }
 
@@ -733,10 +1557,11 @@ cmd_restore() {
 
   [ $notools = 0 ] && step_xcode
   [ $nobrew = 0 ] && step_brew "$snap/Brewfile"
-  [ $notools = 0 ] && step_tools_pre
+  [ $notools = 0 ] && step_tools_pre "$work"
   [ $nohome = 0 ] && step_home "$work"
   [ $nodef = 0 ] && step_defaults "$work" "$alldef"
   [ $norepos = 0 ] && step_repos "$snap/repos.tsv" "$work/stage/repos" "$repos"
+  [ $nohome = 0 ] && step_claude_project_files "$snap/repos.tsv" "$work/stage/repos"
   [ $notools = 0 ] && step_tools_post
   step_launchagents
 
@@ -750,8 +1575,15 @@ Still manual (macOS does not let a script do these):
   - Sign in again to the App Store, your password manager, Claude ('claude'), gh ('gh auth status'), VPN, etc.
   - Time Machine: pick a disk (macbunker is not a substitute)
   - Reboot once so login items, launch agents and preference changes all settle
-  - Review what was replaced: $work/replaced/ (delete it when you are happy)
+  - Review what was replaced: $work/replaced/
+  - Then delete $work
+    (besides the replaced files it holds a decrypted copy of the snapshot, keys included, in stage/)
 EOF
+  if [ "$DRY" = 1 ]; then
+    echo
+    echo "Dry run: nothing above was changed. The snapshot was still decrypted into $work/stage/ to build"
+    echo "the plan, so delete that folder now:  rm -rf \"$work\""
+  fi
 }
 
 # ── other commands ───────────────────────────────────────────────────────────
@@ -778,6 +1610,11 @@ cmd_verify() {
   if [ -f "$snap/repos.tar.gz.enc" ]; then
     unseal "$snap/repos.tar.gz.enc" "$snap/repos.sha256" "$tmp/repos.tar.gz"
     log "repos archive: $(tar -tzf "$tmp/repos.tar.gz" | grep -vc '/$') file(s)"
+    if tar -xzf "$tmp/repos.tar.gz" -C "$tmp" repos/_claude-project-files.tgz 2>/dev/null; then
+      log "  project Claude files: $(tar -tzf "$tmp/repos/_claude-project-files.tgz" | grep -vc '/$')"
+    else
+      warn "  MISSING project Claude files (.claude/, CLAUDE.md, .mcp.json under repo roots)"
+    fi
   fi
   log "verify OK for $(basename "$snap")"
 }
@@ -788,7 +1625,7 @@ cmd_list() {
   ls -1 "$SNAPDIR" 2>/dev/null | grep -E '^[0-9]{4}-' | sort | while IFS= read -r s; do
     printf '%-22s %8s  %-9s %s\n' "$s" "$(hsize "$SNAPDIR/$s")" \
       "$([ -f "$SNAPDIR/$s/.complete" ] && echo complete || echo PARTIAL)" \
-      "$([ -n "$(find "$SNAPDIR/$s" -name '.*.icloud' 2>/dev/null | head -n 1)" ] && echo 'root (evicted locally)' || echo root)"
+      "$([ -n "$(find "$SNAPDIR/$s" \( -name '.*.icloud' -o -flags +dataless \) 2>/dev/null | head -n 1)" ] && echo 'root (in iCloud only, not on this disk)' || echo root)"
   done || true
   ls -1 "$LOCAL_SNAPS" 2>/dev/null | grep -E '^[0-9]{4}-' | sort | while IFS= read -r s; do
     printf '%-22s %8s  %-9s %s\n' "$s" "$(hsize "$LOCAL_SNAPS/$s")" \
@@ -826,7 +1663,29 @@ cmd_status() {
   else
     echo "passphrase:  MISSING — run 'macbunker set-passphrase --generate'"
   fi
-  echo "extra dests: ${MACBUNKER_EXTRA_DESTS:-none}"
+  if [ -z "$MACBUNKER_EXTRA_DESTS" ]; then
+    echo "extra dests: none"
+  else
+    printf '%s\n' "$MACBUNKER_EXTRA_DESTS" | tr ':' '\n' | while IFS= read -r latest; do
+      [ -n "$latest" ] || continue
+      if [ -d "$latest/snapshots" ]; then
+        echo "extra dest:  $latest  (newest $(ls -1 "$latest/snapshots" | grep -E '^[0-9]{4}-' | sort | tail -n 1), $(ls -1 "$latest/snapshots" | grep -cE '^[0-9]{4}-' || true) kept)"
+      else
+        echo "extra dest:  $latest  (NOT mounted)"
+      fi
+    done
+  fi
+  if [ -n "$MACBUNKER_MIRROR_DEST" ]; then
+    if [ -d "$MACBUNKER_MIRROR_DEST/$MIRROR_IMAGE" ]; then
+      echo "mirror:      $MACBUNKER_MIRROR_DEST/$MIRROR_IMAGE  ($(hsize "$MACBUNKER_MIRROR_DEST/$MIRROR_IMAGE"), last refreshed $(cat "$LOCAL/last-mirror" 2>/dev/null || echo never))"
+      [ -s "$LOCAL/mirror-missing.txt" ] && echo "             ** $(wc -l < "$LOCAL/mirror-missing.txt" | tr -d ' ') item(s) had no copy after the last run: $LOCAL/mirror-missing.txt **"
+      [ -s "$LOCAL/mirror-changed-on-disk.txt" ] && echo "             $(wc -l < "$LOCAL/mirror-changed-on-disk.txt" | tr -d ' ') item(s) were added or changed on the disk itself and are kept as they are: $LOCAL/mirror-changed-on-disk.txt"
+    else
+      echo "mirror:      $MACBUNKER_MIRROR_DEST  (NOT mounted, or never run; last refreshed $(cat "$LOCAL/last-mirror" 2>/dev/null || echo never))"
+    fi
+  else
+    echo "mirror:      off (set MACBUNKER_MIRROR_DEST to keep a full copy of ~ on an external disk)"
+  fi
   echo "repo owners: ${MACBUNKER_REPO_OWNERS:-none set (edit macbunker.conf)}"
   echo "logs:        $LOGDIR"
   return 0
@@ -886,7 +1745,8 @@ EOF
 cmd_schedule() {
   mkdir -p "$LOCAL" "$LOGDIR" "$HOME/Library/LaunchAgents"
   mirror_toolkit
-  [ -x "$LOCAL/macbunker.sh" ] || { cp "$SCRIPT_PATH" "$LOCAL/macbunker.sh" && chmod +x "$LOCAL/macbunker.sh"; }
+  [ -s "$LOCAL/macbunker.sh" ] || { safe_cp "$SCRIPT_PATH" "$LOCAL/macbunker.sh" && chmod +x "$LOCAL/macbunker.sh"; } \
+    || die "could not install $LOCAL/macbunker.sh"
   build_app
   cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -905,6 +1765,7 @@ cmd_schedule() {
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>StartInterval</key><integer>1800</integer>
+  <key>MaterializeDatalessFiles</key><true/>
   <key>StandardOutPath</key><string>$LOGDIR/launchd.log</string>
   <key>StandardErrorPath</key><string>$LOGDIR/launchd.log</string>
 </dict>
@@ -937,9 +1798,11 @@ cmd_init() {
     || die "run init from a git checkout of macbunker (git clone https://github.com/bytebunkerlabs/macbunker && cd macbunker && ./macbunker.sh init)"
   case "$ROOT" in "$ICLOUD"*) [ -d "$ICLOUD" ] || die "iCloud Drive is not available; sign in to iCloud, or install elsewhere with --root DIR" ;; esac
   mkdir -p "$ROOT/snapshots" "$LOCAL" "$LOGDIR"
-  cp "$SCRIPT_DIR/macbunker.sh" "$ROOT/macbunker.sh" && chmod +x "$ROOT/macbunker.sh"
+  safe_cp "$SCRIPT_DIR/macbunker.sh" "$ROOT/macbunker.sh" && chmod +x "$ROOT/macbunker.sh" || die "could not install $ROOT/macbunker.sh"
   cp "$SCRIPT_DIR/README.md" "$ROOT/README.md" 2>/dev/null || true
-  for f in include.txt exclude.txt defaults-restore.txt; do
+  cp "$SCRIPT_DIR/GUIDE.md" "$ROOT/GUIDE.md" 2>/dev/null || true    # the step-by-step guide travels with the backups
+  write_restore_command "$ROOT"
+  for f in include.txt exclude.txt mirror-exclude.txt defaults-restore.txt; do
     [ -f "$ROOT/$f" ] || cp "$SCRIPT_DIR/$f" "$ROOT/$f"
   done
   if [ ! -f "$ROOT/macbunker.conf" ]; then
@@ -972,7 +1835,7 @@ macbunker is installed.
   next:       macbunker backup            take the first snapshot now
               macbunker show-passphrase   save the passphrase in your password manager
               macbunker status            check on it any time
-  edit:       $ROOT/macbunker.conf, include.txt, exclude.txt, defaults-restore.txt
+  edit:       $ROOT/macbunker.conf, include.txt, exclude.txt, mirror-exclude.txt, defaults-restore.txt
 EOF
 }
 
@@ -982,8 +1845,12 @@ macbunker $VERSION — back up and restore a Mac (dotfiles, ~/.claude, apps, def
 root: $ROOT     local mirror + staging: $LOCAL
 
   macbunker init [--root DIR] [--generate]   install/upgrade the toolkit from this checkout, set passphrase + schedule
-  macbunker backup                     snapshot now (built in ~/.macbunker/snapshots, published to <root>/snapshots/)
-  macbunker publish                    push snapshots that are still only local into the root
+  macbunker backup [--no-mirror]       snapshot now: built in ~/.macbunker/snapshots, published to <root>/snapshots/,
+                                       copied to each mounted MACBUNKER_EXTRA_DESTS, then the mirror is refreshed
+  macbunker publish                    push snapshots that are still only local into the root and the extra destinations
+  macbunker mirror [--no-hydrate]      refresh the full copy of ~ in the encrypted image at MACBUNKER_MIRROR_DEST
+                                       (--no-hydrate: skip files iCloud has evicted instead of downloading them)
+  macbunker mirror open | close        mount that image to browse or copy files back / unmount it
   macbunker restore [options]          restore onto this Mac from a snapshot
       --snapshot NAME|/path          which snapshot (default: newest in root)
       --repos none|mine|all          re-clone git repos (default none; 'mine' = owners in macbunker.conf)
@@ -998,7 +1865,8 @@ root: $ROOT     local mirror + staging: $LOCAL
   macbunker set-passphrase [--generate]   store the encryption passphrase in the login keychain
   macbunker show-passphrase            print it (save it in your password manager!)
 
-Edit include.txt / exclude.txt / defaults-restore.txt / macbunker.conf in the root to change what is captured.
+Edit include.txt / exclude.txt / mirror-exclude.txt / defaults-restore.txt / macbunker.conf in the root to change
+what is captured.
 EOF
 }
 
@@ -1007,6 +1875,8 @@ case "${1:-help}" in
   _finish-init)    cmd_finish_init "${2:-0}" ;;
   backup)          shift; cmd_backup "$@" ;;
   publish)         cmd_publish ;;
+  mirror)          shift; cmd_mirror "$@" ;;
+  _hydrate)        shift; cmd_hydrate "$@" ;;
   restore)         shift; cmd_restore "$@" ;;
   verify)          shift; cmd_verify "$@" ;;
   list)            cmd_list ;;
